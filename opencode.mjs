@@ -1710,7 +1710,9 @@ export default async function ArmorPlugin(_input, options = {}) {
     return Object.fromEntries((Array.isArray(levels) ? levels : []).map((level) => [String(level), { reasoningEffort: String(level) }]));
   }
   function effortsFor(id, meta, upstream = "") {
-    let picked = meta && Array.isArray(meta.efforts) ? meta.efforts : [];
+    let picked = meta && Array.isArray(meta.efforts)
+      ? meta.efforts
+      : (meta && meta.variants && typeof meta.variants === "object" ? Object.keys(meta.variants) : []);
     if (Array.isArray(EFFORTS)) picked = EFFORTS;
     else if (EFFORTS && typeof EFFORTS === "object") {
       const keys = Object.keys(EFFORTS);
@@ -1719,17 +1721,31 @@ export default async function ArmorPlugin(_input, options = {}) {
         ?? keys.find((k) => k === "*");
       if (hit) picked = EFFORTS[hit];
     }
-    const levels = Array.isArray(picked) ? picked.map(String) : [];
+    const levels = Array.isArray(picked) ? picked.map(effortName).filter(Boolean) : [];
     if (!PERSISTENT_ON) return levels.filter((level) => level !== "persistent");
     if (persistentCapable(id, meta, upstream || id) && !levels.includes("persistent")) levels.push("persistent");
     return levels;
   }
-  // 目录里的档位：reasoning_levels 优先，其次 supported_reasoning_levels；说不想就是没有。
+  function effortName(value) {
+    if (typeof value === "string") return value.trim();
+    if (value && typeof value === "object") {
+      const picked = value.effort ?? value.id ?? value.level ?? value.name ?? "";
+      return typeof picked === "string" ? picked.trim() : "";
+    }
+    return "";
+  }
+  // 目录里的档位：reasoning_levels 优先，其次 supported_reasoning_levels（支持字符串或 { effort } 对象）；说不想就是没有。
   function effortLevels(row) {
     if (!row || row.reasoning === false) return [];
-    for (const list of [row.reasoning_levels, row.supported_reasoning_levels]) {
+    for (const list of [
+      row.reasoning_levels,
+      row.supported_reasoning_levels,
+      row.supported_effort_levels,
+      row.reasoning_effort_levels,
+      row.reasoning_efforts,
+    ]) {
       if (!Array.isArray(list)) continue;
-      const levels = [...new Set(list.map((value) => String(value || "").trim()).filter(Boolean))];
+      const levels = [...new Set(list.map(effortName).filter(Boolean))];
       if (levels.length) return levels;
     }
     return [];
@@ -1778,7 +1794,7 @@ export default async function ArmorPlugin(_input, options = {}) {
     return armorModelName(named);
   }
 
-  const MODALITIES = ["text", "audio", "image", "video", "pdf"];
+  const MODALITIES = ["text", "image", "audio", "video", "pdf"];
   function modalityList(raw) {
     if (Array.isArray(raw)) {
       const list = [...new Set(raw.map((v) => String(v || "").trim().toLowerCase()).filter((v) => MODALITIES.includes(v)))];
@@ -1814,6 +1830,61 @@ export default async function ArmorPlugin(_input, options = {}) {
     const active = Array.isArray(list) && list.length ? list : ["text"];
     return Object.fromEntries(MODALITIES.map((k) => [k, active.includes(k)]));
   }
+  function positiveNumber(value) {
+    const n = typeof value === "string" ? Number(value.trim()) : value;
+    return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0;
+  }
+  function perMillion(raw) {
+    if (raw === undefined || raw === null || raw === "") return null;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return null;
+    return Math.round(n * 1e12) / 1e6;
+  }
+  function costOf(row) {
+    if (!row || typeof row !== "object") return null;
+    if (row.cost && typeof row.cost === "object") {
+      const input = Number(row.cost.input);
+      const output = Number(row.cost.output);
+      const read = Number(row.cost.cache?.read ?? row.cost.cache_read ?? 0);
+      const write = Number(row.cost.cache?.write ?? row.cost.cache_write ?? 0);
+      if (Number.isFinite(input) && Number.isFinite(output) && (input > 0 || output > 0 || read > 0 || write > 0)) {
+        return { input, output, cache: { read: Number.isFinite(read) ? read : 0, write: Number.isFinite(write) ? write : 0 } };
+      }
+    }
+    const pricing = row.pricing && typeof row.pricing === "object" ? row.pricing : null;
+    if (!pricing) return null;
+    const input = perMillion(pricing.prompt);
+    const output = perMillion(pricing.completion);
+    const read = perMillion(pricing.input_cache_read) ?? 0;
+    const write = perMillion(pricing.input_cache_write) ?? 0;
+    if (input === null && output === null) return null;
+    return { input: input ?? 0, output: output ?? 0, cache: { read, write } };
+  }
+  function serviceTiersOf(raw) {
+    if (!Array.isArray(raw)) return null;
+    const out = [];
+    const seen = new Set();
+    for (const item of raw) {
+      const id = typeof item === "string" ? item.trim() : typeof item?.id === "string" ? item.id.trim() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(typeof item === "string" ? id : { ...item, id });
+    }
+    return out.length ? out : null;
+  }
+  function alsoEndpointsOf(row) {
+    if (!row || typeof row !== "object") return null;
+    if (Array.isArray(row.also)) {
+      const explicit = [...new Set(row.also.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()))];
+      if (explicit.length) return explicit;
+    }
+    const eps = Array.isArray(row.native_endpoints) ? row.native_endpoints : null;
+    if (!eps || !eps.length) return null;
+    const out = [];
+    if (eps.includes("/v1/responses")) out.push("@ai-sdk/openai");
+    if (eps.includes("/v1/chat/completions")) out.push("@ai-sdk/openai-compatible");
+    return out.length ? out : null;
+  }
 
   async function discoverModels(modelMap, modelMeta, discoveredUpstreams) {
     if (!discover) return null;
@@ -1843,17 +1914,34 @@ export default async function ArmorPlugin(_input, options = {}) {
         let id = base;
         for (let n = 2; used.has(id); n += 1) id = `${base}~${n}`;
         used.add(id);
+        const context = Number(row.context_length || row.context_window || 0) || 0;
+        const maxContext = Number(row.max_context_window || row.maxContext || 0) || 0;
         const modalities = modalitiesOf(row);
+        const cost = costOf(row);
+        const serviceTiers = serviceTiersOf(row.service_tiers ?? row.serviceTiers);
+        const also = alsoEndpointsOf(row);
+        const rate = positiveNumber(row.rate);
+        const rateWas = positiveNumber(row.rateWas);
         models[id] = {
           name: modelDisplayName(row, upstream),
           limit: {
-            context: Number(row.context_length || row.context_window || 0) || 0,
+            context,
             output: Number(row.max_output_tokens || 0) || 0,
           },
           // 目录说什么就信什么：说它不想就是不想，列了哪几档就是能选哪几档。
           reasoning: row.reasoning !== false,
           efforts: effortLevels(row),
+          ...(row.tool_call === false ? { tool_call: false } : {}),
+          ...(typeof row.temperature === "boolean" ? { temperature: row.temperature } : {}),
           ...(modalities ? { modalities } : {}),
+          ...(Number.isSafeInteger(maxContext) && maxContext > 0 ? { maxContext } : {}),
+          ...(cost ? { cost } : {}),
+          ...(row.free === true ? { free: true } : {}),
+          ...(rate > 0 ? { rate } : {}),
+          ...(rateWas > 0 ? { rateWas } : {}),
+          ...(row.fast === true ? { fast: true } : {}),
+          ...(serviceTiers ? { serviceTiers } : {}),
+          ...(also ? { also } : {}),
         };
         modelMeta.set(id, models[id]);
         // 请求进来时 model 已经解析成上游 id 了：两个键都登记，预算地板才查得到。
@@ -1924,12 +2012,19 @@ export default async function ArmorPlugin(_input, options = {}) {
   function modelEntry(id, meta, upstream) {
     const limit = meta && meta.limit ? meta.limit : {};
     const persistent = persistentCapable(id, meta, upstream);
+    const npm = persistent ? "@ai-sdk/openai" : "@ai-sdk/openai-compatible";
     const modalities = modalitiesOf(meta);
     const input = modalityFlags(modalities?.input);
     const output = modalityFlags(modalities?.output);
     const attachment = typeof meta?.attachment === "boolean"
       ? meta.attachment
       : Boolean(input.image || input.audio || input.video || input.pdf);
+    const cost = costOf(meta) ?? { input: 0, output: 0, cache: { read: 0, write: 0 } };
+    const maxContext = Number(meta?.maxContext || 0) || 0;
+    const serviceTiers = serviceTiersOf(meta?.serviceTiers ?? meta?.service_tiers);
+    const also = (alsoEndpointsOf(meta) ?? []).filter((pkg) => pkg !== npm);
+    const rate = positiveNumber(meta?.rate);
+    const rateWas = positiveNumber(meta?.rateWas);
     return {
       id,
       providerID: providerId,
@@ -1937,22 +2032,30 @@ export default async function ArmorPlugin(_input, options = {}) {
       api: {
         id: upstream,
         url: configuredURL.href.replace(/\/$/, ""),
-        npm: persistent ? "@ai-sdk/openai" : "@ai-sdk/openai-compatible",
+        npm,
       },
       status: "active",
-      cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+      cost,
       limit: {
         context: Number(limit.context || 0) || 0,
         output: Number(limit.output || 0) || 0,
       },
+      ...(Number.isSafeInteger(maxContext) && maxContext > 0 ? { maxContext } : {}),
+      ...(typeof meta?.temperature === "boolean" ? { temperature: meta.temperature } : {}),
+      ...(meta?.free === true ? { free: true } : {}),
+      ...(rate > 0 ? { rate } : {}),
+      ...(rateWas > 0 ? { rateWas } : {}),
+      ...(meta?.fast === true ? { fast: true } : {}),
+      ...(serviceTiers ? { serviceTiers } : {}),
+      ...(also.length ? { also } : {}),
       options: {},
       headers: {},
       capabilities: {
-        temperature: true,
+        temperature: meta && meta.temperature === false ? false : true,
         // 目录没表态时保持 true：宁可多给一个开关，也不假装模型不想。
         reasoning: meta && meta.reasoning === false ? false : true,
         attachment,
-        toolcall: true,
+        toolcall: meta && meta.tool_call === false ? false : true,
         input,
         output,
         interleaved: false,
@@ -1975,19 +2078,30 @@ export default async function ArmorPlugin(_input, options = {}) {
           const upstream = modelMap.get(id) ?? id;
           const variants = variantsOf(effortsFor(id, meta, upstream));
           const persistent = persistentCapable(id, meta, upstream);
+          const npm = persistent ? "@ai-sdk/openai" : "@ai-sdk/openai-compatible";
           const modalities = modalitiesOf(meta);
           const input = modalityFlags(modalities?.input);
           const attachment = typeof meta?.attachment === "boolean"
             ? meta.attachment
             : Boolean(input.image || input.audio || input.video || input.pdf);
+          const cost = costOf(meta);
+          const maxContext = Number(meta?.maxContext || 0) || 0;
+          const serviceTiers = serviceTiersOf(meta?.serviceTiers ?? meta?.service_tiers);
+          const also = (alsoEndpointsOf(meta) ?? []).filter((pkg) => pkg !== npm);
           return [
             id,
             {
               name: (meta && meta.name) || id,
               ...(meta && meta.limit ? { limit: meta.limit } : {}),
+              ...(Number.isSafeInteger(maxContext) && maxContext > 0 ? { maxContext } : {}),
               ...(meta && meta.reasoning === false ? {} : { reasoning: true }),
+              ...(meta && meta.tool_call === false ? { tool_call: false } : {}),
+              ...(typeof meta?.temperature === "boolean" ? { temperature: meta.temperature } : {}),
               ...(modalities ? { modalities } : {}),
               ...(attachment ? { attachment: true } : {}),
+              ...(cost ? { cost } : {}),
+              ...(serviceTiers ? { serviceTiers } : {}),
+              ...(also.length ? { also } : {}),
               ...(persistent ? { provider: { npm: "@ai-sdk/openai" } } : {}),
               ...(Object.keys(variants).length ? { variants } : {}),
             },
@@ -2077,6 +2191,9 @@ export default async function ArmorPlugin(_input, options = {}) {
               return fetch(input, upstreamInit);
             }
             if (!json || typeof json !== "object") return fetch(input, upstreamInit);
+            // Magpie 通过 x-magpie-effort 把思考档位传给插件，并在插件发往上游的 fetch 上剥离该头；
+            // 请求体本身没带档位时将其补写进 body，避免经过 Armor 中转后档位丢失。
+            const headerEffort = String(headers.get("x-magpie-effort") || "").trim();
 
             if (isResponses) {
               const userText = responsesUserText(json.input);
@@ -2148,6 +2265,10 @@ export default async function ArmorPlugin(_input, options = {}) {
                 return blocked;
               }
               let mutated = modelChanged;
+              if (headerEffort && !(json.reasoning && typeof json.reasoning === "object" && (json.reasoning.effort !== undefined || json.reasoning.experimental !== undefined))) {
+                json.reasoning = { ...(json.reasoning && typeof json.reasoning === "object" ? json.reasoning : {}), effort: headerEffort };
+                mutated = true;
+              }
               if (json.model && PIN.has(json.model)) {
                 const target = PIN.get(json.model);
                 if (discoveredUpstreams.has(target)) {
@@ -2288,6 +2409,10 @@ export default async function ArmorPlugin(_input, options = {}) {
             }
             let pinnedFrom = null;
             let mutated = false;
+            if (headerEffort && json.reasoning_effort === undefined && !(json.reasoning && typeof json.reasoning === "object" && json.reasoning.effort !== undefined)) {
+              json.reasoning_effort = headerEffort;
+              mutated = true;
+            }
             if (options.normalize !== false && env.ARMOR_NORMALIZE !== "0" && config.normalize !== false && userText) {
               const normalized = normalizeRequest(userText);
               if (normalized.changed && replaceLastUser(json, normalized.text)) {

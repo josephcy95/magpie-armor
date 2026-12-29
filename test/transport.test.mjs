@@ -822,19 +822,138 @@ test("the catalog's modalities propagate to provider.models and config", async (
 
   const wb = models["workbuddy-deepseek-v4.1-flash"];
   assert.equal(wb.capabilities.attachment, true);
-  assert.deepEqual(wb.capabilities.input, { text: true, audio: false, image: true, video: false, pdf: false });
-  assert.deepEqual(wb.capabilities.output, { text: true, audio: false, image: false, video: false, pdf: false });
+  assert.deepEqual(wb.capabilities.input, { text: true, image: true, audio: false, video: false, pdf: false });
+  assert.deepEqual(wb.capabilities.output, { text: true, image: false, audio: false, video: false, pdf: false });
   assert.deepEqual(config.provider.armor.models["workbuddy-deepseek-v4.1-flash"].modalities, { input: ["text", "image"], output: ["text"] });
 
   const gem = models["google-gemini-3.8-flash"];
   assert.equal(gem.capabilities.attachment, true);
-  assert.deepEqual(gem.capabilities.input, { text: true, audio: true, image: true, video: true, pdf: true });
-  assert.deepEqual(gem.capabilities.output, { text: true, audio: false, image: true, video: false, pdf: false });
+  assert.deepEqual(gem.capabilities.input, { text: true, image: true, audio: true, video: true, pdf: true });
+  assert.deepEqual(gem.capabilities.output, { text: true, image: true, audio: false, video: false, pdf: false });
 
   const plain = models["plain-text-only"];
   assert.equal(plain.capabilities.attachment, false);
-  assert.deepEqual(plain.capabilities.input, { text: true, audio: false, image: false, video: false, pdf: false });
-  assert.deepEqual(plain.capabilities.output, { text: true, audio: false, image: false, video: false, pdf: false });
+  assert.deepEqual(plain.capabilities.input, { text: true, image: false, audio: false, video: false, pdf: false });
+  assert.deepEqual(plain.capabilities.output, { text: true, image: false, audio: false, video: false, pdf: false });
+});
+
+test("object supported_reasoning_levels and extended upstream metadata propagate cleanly", async (t) => {
+  const catalog = json(200, {
+    data: [
+      {
+        id: "codex/gpt-6.2-sol",
+        display_name: "GPT-6.2 Sol",
+        context_window: 500000,
+        max_context_window: 872000,
+        max_output_tokens: 128000,
+        reasoning: true,
+        supported_reasoning_levels: [{ effort: "low" }, { effort: "medium" }, { effort: "high" }, { effort: "max" }],
+        service_tiers: [{ id: "priority", name: "Fast" }],
+        native_endpoints: ["/v1/responses"],
+        pricing: { prompt: "0.000002", completion: "0.00001", input_cache_read: "0.0000001", input_cache_write: "0.0000025" },
+      },
+      {
+        id: "workbuddy/deepseek-v4.1-flash",
+        display_name: "DeepSeek V4.1 Flash",
+        context_length: 1000000,
+        max_output_tokens: 128000,
+        reasoning: true,
+        supported_reasoning_levels: [{ effort: "none" }, { effort: "high" }],
+        rate: 0.11,
+        rateWas: 0.25,
+        free: false,
+        pricing: { prompt: "0.00000015", completion: "0.0000006", input_cache_read: "0.000000003" },
+      },
+      {
+        id: "zcode/GLM-5.4-Trial",
+        display_name: "GLM-5.4-Trial",
+        context_length: 500000,
+        max_output_tokens: 128000,
+        free: true,
+        tool_call: false,
+        temperature: false,
+        native_endpoints: ["/v1/messages"],
+      },
+    ],
+  });
+  const server = await fixture(t, catalog, catalog);
+  const hook = await ArmorPlugin({}, { baseURL: server.baseURL, discover: true, minCompletion: 20 });
+  const config = {};
+  await hook.config(config);
+  const models = await hook.provider.models({ models: {} });
+
+  const sol = models["codex-gpt-6.2-sol"];
+  assert.deepEqual(Object.keys(sol.variants), ["low", "medium", "high", "max"]);
+  assert.equal(sol.maxContext, 872000);
+  assert.deepEqual(sol.serviceTiers, [{ id: "priority", name: "Fast" }]);
+  assert.deepEqual(sol.also, ["@ai-sdk/openai"]);
+  assert.deepEqual(sol.cost, { input: 2, output: 10, cache: { read: 0.1, write: 2.5 } });
+
+  const wb = models["workbuddy-deepseek-v4.1-flash"];
+  assert.deepEqual(Object.keys(wb.variants), ["none", "high"]);
+  assert.equal(wb.rate, 0.11);
+  assert.equal(wb.rateWas, 0.25);
+  assert.deepEqual(wb.cost, { input: 0.15, output: 0.6, cache: { read: 0.003, write: 0 } });
+
+  const trial = models["zcode-GLM-5.4-Trial"];
+  assert.equal(trial.free, true);
+  assert.equal(trial.capabilities.toolcall, false);
+  assert.equal(trial.capabilities.temperature, false);
+  assert.equal(trial.temperature, false);
+  assert.equal(trial.also, undefined);
+});
+
+test("x-magpie-effort header is preserved into upstream request body on chat and responses", async (t) => {
+  const server = await fixture(
+    t,
+    json(200, completion),
+    json(200, completion),
+    json(200, { id: "resp_eff", object: "response", status: "completed", model: "codex/gpt-6.2-sol", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }] }),
+  );
+  const hook = await ArmorPlugin({}, {
+    baseURL: server.baseURL,
+    discover: false,
+    injectPrompts: false,
+    tools: false,
+    minCompletion: 0,
+    maxAttempts: 1,
+    models: {
+      "wb-ds": { name: "WB DS", reasoning: true },
+      "sol": { name: "Sol", reasoning: true },
+    },
+    modelMap: {
+      "wb-ds": "workbuddy/deepseek-v4.1-flash",
+      "sol": "codex/gpt-6.2-sol",
+    },
+  });
+  const loader = await hook.auth.loader(async () => ({ type: "api", key: "k" }));
+
+  // 1. Chat completions without body effort gets x-magpie-effort promoted
+  await loader.fetch(loader.baseURL + "/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-magpie-effort": "high" },
+    body: JSON.stringify({ model: "armor/wb-ds", messages: [{ role: "user", content: "hi" }], stream: false }),
+  });
+  const chat1 = JSON.parse(server.requests[0].body);
+  assert.equal(chat1.reasoning_effort, "high");
+
+  // 2. Explicit body reasoning_effort takes precedence over x-magpie-effort
+  await loader.fetch(loader.baseURL + "/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-magpie-effort": "high" },
+    body: JSON.stringify({ model: "armor/wb-ds", messages: [{ role: "user", content: "hi" }], reasoning_effort: "low", stream: false }),
+  });
+  const chat2 = JSON.parse(server.requests[1].body);
+  assert.equal(chat2.reasoning_effort, "low");
+
+  // 3. Responses API promotes x-magpie-effort into reasoning.effort
+  await loader.fetch(loader.baseURL + "/responses", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-magpie-effort": "xhigh" },
+    body: JSON.stringify({ model: "armor/sol", input: "hi", stream: false }),
+  });
+  const resp1 = JSON.parse(server.requests[2].body);
+  assert.deepEqual(resp1.reasoning, { effort: "xhigh" });
 });
 
 test("the efforts option overrides the catalog's levels", async (t) => {
